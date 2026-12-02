@@ -13,7 +13,8 @@ const ID: Kind = Kind::Integer {
 };
 
 /// Every setting a Location takes beyond its address, the server's host
-/// and port, `host:2049`: where a Location mounts.
+/// and port, `host:2049`: where a Location mounts. A Send Location's `name`
+/// is the capability's pattern (`transport::file_name::PATTERN`).
 pub const SETTINGS: &Settings = &Settings {
     technology: env!("CARGO_PKG_NAME"),
     settings: &[
@@ -33,6 +34,7 @@ pub const SETTINGS: &Settings = &Settings {
                       refused one is never removed.",
             applies: Applies::Receive,
         },
+        transport::file_name::PATTERN,
         Setting {
             name: "machine",
             kind: Kind::Text,

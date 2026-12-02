@@ -14,7 +14,10 @@
 //! removed only when its receive cycle accepted it ([`connection`]); a
 //! refused file is left where it lies and not received again while the
 //! length and modification time a `LOOKUP` gives it are unchanged. A Send
-//! Location mounts, creates, writes and commits.
+//! Location mounts, creates, writes and commits each Message's file on the
+//! export, named as the file family names one (`transport::file_name`;
+//! ADR-0024, amendment 2026-12-02): the name it was received under, else
+//! its `name` pattern or the identifier.
 //! Either may instead accept clients directly through [`Session`], one
 //! client's worth of server over one export in memory. The mount program
 //! is spoken on the NFS port itself, which is where a server that answers
@@ -27,8 +30,8 @@
 //! waits for a listing to stop changing.
 //!
 //! The origin URI carries what the server knew: `nfs://server/export/name`.
-//! A send target is `nfs://host:2049/export/name`, or a name alone on the
-//! configured server and export.
+//! A Send Location names the empty target, its server and export; a test or
+//! a tool names `nfs://host:2049/export/name`, or a name alone there.
 //!
 //! **Built with its `declaration` feature alone** the crate is
 //! [`declaration`].
@@ -76,6 +79,8 @@ pub use session::{Event, Session};
 #[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
 #[cfg(feature = "default")]
+use transport::file_name::Naming;
+#[cfg(feature = "default")]
 use transport::listening::{Accepting, Listening};
 #[cfg(feature = "default")]
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
@@ -99,6 +104,8 @@ const LOOPBACK_FILE: &str = "probe.bin";
 pub struct NfsTransport {
     server: String,
     export: String,
+    /// How a send names the file it writes: its Location's `name` pattern.
+    naming: Naming,
     credentials: Unix,
     delete_after_retrieve: bool,
     timeout: Option<Duration>,
@@ -121,6 +128,7 @@ impl NfsTransport {
         Self {
             server: server.into(),
             export: export.into(),
+            naming: Naming::default(),
             credentials: Unix::default(),
             delete_after_retrieve: DELETE_AFTER_RETRIEVE,
             timeout: None,
@@ -170,7 +178,8 @@ impl NfsTransport {
 
     /// Where a target names the server, export and file itself —
     /// `nfs://host:2049/export/name` — or is a name alone on this
-    /// transport's export.
+    /// transport's export; the empty target, a Send Location's, names the
+    /// export alone.
     fn resolve<'a>(&'a self, target: &'a str) -> Result<(&'a str, String, &'a str)> {
         match Target::under(Self::SCHEMES, target).map(|named| (named.authority(), named.path())) {
             Some((server, path)) => {
@@ -182,7 +191,7 @@ impl NfsTransport {
                     })?;
                 Ok((server, format!("/{export}"), name))
             }
-            None if target.contains('/') || target.is_empty() => Err(protocol_error(format!(
+            None if target.contains('/') => Err(protocol_error(format!(
                 "{target:?} is not a name on {}",
                 self.export
             ))),
@@ -264,18 +273,22 @@ impl Transport for NfsTransport {
     }
 
     /// Create, write and commit the file on the connection kept for the
-    /// server, the export mounted on it once. The mount is not given back
-    /// per file: `UMNT` only tells the server's list of mounts, and the
-    /// connection keeps using it.
+    /// server, the export mounted on it once, named as the Message says
+    /// ([`Naming::placed`]); the name a test or a tool gave, where it sent
+    /// bytes it holds. The mount is not given back per file: `UMNT` only
+    /// tells the server's list of mounts, and the connection keeps using it.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
-        let (server, export, name) = self.resolve(target)?;
+        let (server, export, path) = self.resolve(target)?;
+        let name = self
+            .naming
+            .placed(&outgoing, path, "", &format!("{server}{export}"))?;
         self.writers.exchange(
             server,
             || Client::connect(server, self.credentials.clone(), self.timeout).map(Connection::new),
             |connection| {
                 connection.with(|client| {
                     let root = client.root(&export)?;
-                    let file = client.create(&root, name)?;
+                    let file = client.create(&root, &name)?;
                     client.write_all(&file, &outgoing)
                 })
             },
@@ -296,6 +309,12 @@ impl Configured for NfsTransport {
         Some(&mut self.timeout)
     }
 
+    /// The empty target: the export the Location's settings name, on the
+    /// server its address names (ADR-0024, amendment 2026-12-02).
+    fn own_target(_address: &str) -> &str {
+        transport::destination::OWN
+    }
+
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let id = |name: &str, fallback: u32| {
             settings.optional_integer(name).map_or(Ok(fallback), |id| {
@@ -314,6 +333,7 @@ impl Configured for NfsTransport {
         if settings.optional_boolean("delete_after_retrieve") == Some(false) {
             transport = transport.leaving_files();
         }
+        transport.naming = Naming::read(settings);
         Ok(transport)
     }
 }
@@ -419,6 +439,62 @@ mod tests {
             let arrived = pair.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }
+    }
+
+    /// Two Messages sent to one Location land as two files on its export,
+    /// each under the name it was received under, and one carrying none
+    /// under the Location's pattern, as the file family names a file; held
+    /// bytes sent to the Location's own target name nothing, and are
+    /// refused before the server is reached.
+    #[test]
+    fn each_message_is_written_under_its_own_name_on_the_export() {
+        use transport::file_name::received_as;
+        use xcore::settings::Given;
+        let far_end = NfsTransport::new("127.0.0.1:0", "/orders").timing_out_after(secs(2));
+        let (listener, address) = far_end.bind().expect("binding");
+        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        let given = [
+            text("export", "/orders"),
+            text("name", "order-{message}.edi"),
+        ];
+        let location = format!("nfs://{address}");
+        let near = NfsTransport::open(&location, Applies::Send, &given)
+            .expect("built")
+            .timing_out_after(secs(2));
+        let refused = near
+            .send(NfsTransport::own_target(&location), b"held")
+            .expect_err("names nothing");
+        assert!(refused.message.contains("names no file"), "{refused}");
+        let message = "0199f0a1-7c2e";
+        let sender = std::thread::spawn(move || {
+            for name in [Some("1.edi"), Some("2.edi"), None] {
+                let context = received_as(name);
+                let body = name.unwrap_or("patterned").as_bytes();
+                let outgoing = transport::Outgoing::held(body).carrying(&context);
+                near.send_from(
+                    NfsTransport::own_target(&location),
+                    outgoing.of_message(message),
+                )?;
+            }
+            Ok::<_, transport::TransportError>(())
+        });
+        let mut session = far_end.accept_one(&listener).expect("accepting");
+        let stored: Vec<Taken> = (0..3)
+            .map(|_| session.next_store().expect("stored").expect("one"))
+            .collect();
+        sender.join().expect("thread").expect("sent");
+        let patterned = format!("order-{message}.edi");
+        let expected = [
+            ("1.edi", "1.edi"),
+            ("2.edi", "2.edi"),
+            (patterned.as_str(), "patterned"),
+        ];
+        for (taken, (name, bytes)) in stored.iter().zip(expected) {
+            let written = format!("/orders/{name}");
+            assert!(taken.origin_uri.ends_with(&written), "{}", taken.origin_uri);
+            assert_eq!(taken.bytes, bytes.as_bytes());
+        }
+        assert_eq!(session.files().len(), 3, "none written over another");
     }
 
     #[test]
