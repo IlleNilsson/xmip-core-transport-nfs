@@ -3,7 +3,7 @@ name = "xmip-core-transport-nfs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-nfs"
+repository = "https://github.com/xmip-io/xmip-core-transport-nfs"
 description = "NFS transport: one file on an export is one Stream — NFS version 3 over ONC RPC on TCP, against a server or the in-process one this crate carries. A xmip-core-transport technology."
 publish.workspace = true
 
